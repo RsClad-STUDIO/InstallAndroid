@@ -25,6 +25,10 @@ import java.util.List;
 
 public class MainActivity extends Activity {
 
+    private static final int INSTALL_RESULT_FAILED = 0;
+    private static final int INSTALL_RESULT_SUCCESS = 1;
+    private static final int INSTALL_RESULT_UNKNOWN = -1;
+
     private TextView titleView;
     private TextView infoView;
     private TextView logView;
@@ -203,6 +207,31 @@ public class MainActivity extends Activity {
             appendLog("[+] Detected internal storage target: /dev/block/" + internalDisks.get(0));
         }
         infoView.setText(sb.toString());
+        checkExistingInstallerState();
+    }
+
+    private void checkExistingInstallerState() {
+        String state = getSystemProperty("vendor.installer.state");
+        String serviceState = getSystemProperty("init.svc.install_to_emmc");
+        boolean serviceActive = "running".equalsIgnoreCase(serviceState)
+                || "restarting".equalsIgnoreCase(serviceState)
+                || "stopping".equalsIgnoreCase(serviceState);
+
+        if (serviceActive || "starting".equalsIgnoreCase(state)
+                || "running".equalsIgnoreCase(state)) {
+            installButton.setEnabled(false);
+            installButton.setText("Installer State Requires Attention");
+            infoView.append("\n\nAn installation may still be running, or its state is uncertain. "
+                    + "Starting another installation is disabled to protect internal storage.");
+            appendLog("[-] Existing installer state detected (service=" + serviceState
+                    + ", state=" + state + "). Retry is disabled.");
+        } else if ("success".equalsIgnoreCase(state)
+                && "stopped".equalsIgnoreCase(serviceState)) {
+            installButton.setEnabled(false);
+            installButton.setText("Installation Complete");
+            appendLog("[+] A completed installation was detected.");
+            showRebootDialog();
+        }
     }
 
     private long getDiskSizeGb(String diskName) {
@@ -249,17 +278,24 @@ public class MainActivity extends Activity {
         new Thread(new Runnable() {
             @Override
             public void run() {
-                boolean success = runInstallerService(target);
+                int result = runInstallerService(target);
                 handler.post(new Runnable() {
                     @Override
                     public void run() {
                         getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
                         progressBar.setVisibility(View.GONE);
-                        if (success) {
+                        if (result == INSTALL_RESULT_SUCCESS) {
                             showRebootDialog();
-                        } else {
+                        } else if (result == INSTALL_RESULT_FAILED) {
                             installButton.setEnabled(true);
-                            appendLog("\n[-] Installation encountered errors. See logs above.");
+                            appendLog("\n[-] Installation failed and the installer service stopped. "
+                                    + "A new attempt requires a fresh confirmation.");
+                        } else {
+                            installButton.setEnabled(false);
+                            installButton.setText("Retry Disabled - State Unknown");
+                            infoView.append("\n\nInstaller completion could not be verified. "
+                                    + "Do not start another installation. Check installer service and logs first.");
+                            appendLog("[-] Installer state is unknown. Retry remains disabled.");
                         }
                     }
                 });
@@ -267,33 +303,40 @@ public class MainActivity extends Activity {
         }).start();
     }
 
-    private boolean runInstallerService(String target) {
+    private int runInstallerService(String target) {
         try {
-            // Pass target drive via system property (avoids filesystem permission issues)
             appendLog("[*] Setting target drive: " + target);
-            setSystemProperty("vendor.installer.target", target);
+            if (!setSystemProperty("vendor.installer.target", target)
+                    || !target.equals(getSystemProperty("vendor.installer.target"))) {
+                appendLog("[-] ERROR: Could not verify the selected target disk.");
+                return INSTALL_RESULT_UNKNOWN;
+            }
 
-            // Reset state
-            setSystemProperty("vendor.installer.state", "starting");
-            setSystemProperty("vendor.installer.percent", "0");
+            // Reset state before the single init property trigger.
+            if (!setSystemProperty("vendor.installer.state", "starting")
+                    || !"starting".equals(getSystemProperty("vendor.installer.state"))) {
+                appendLog("[-] ERROR: Could not establish a fresh installer state.");
+                return INSTALL_RESULT_UNKNOWN;
+            }
+            if (!setSystemProperty("vendor.installer.percent", "0")) {
+                appendLog("[-] ERROR: Could not reset installer progress.");
+                return INSTALL_RESULT_UNKNOWN;
+            }
 
-            // Launch backend installer daemon via init property
+            // init.trogdor.rc maps this property trigger to start install_to_emmc.
+            // Do not also issue ctl.start: one request path avoids duplicate start races.
             appendLog("[*] Launching installer daemon...");
-            setSystemProperty("vendor.installer.action", "start");
-            try {
-                Runtime.getRuntime().exec(new String[]{"setprop", "ctl.start", "install_to_emmc"});
-            } catch (Exception ignored) {}
+            if (!setSystemProperty("vendor.installer.action", "start")) {
+                appendLog("[-] ERROR: Could not send the installer start request.");
+                return INSTALL_RESULT_UNKNOWN;
+            }
 
             long lastPos = 0;
-            boolean finished = false;
-            boolean success = false;
-            int timeoutSecs = 900; // 15 minute timeout
             long startTime = System.currentTimeMillis();
-
-            // Log file is created by root daemon in /metadata/install.log or /data/local/tmp/install.log
+            boolean timeoutNoticeShown = false;
             File logFile = new File("/metadata/install.log");
 
-            while (!finished) {
+            while (true) {
                 Thread.sleep(500);
 
                 if (!logFile.exists() || !logFile.canRead()) {
@@ -303,13 +346,6 @@ public class MainActivity extends Activity {
                     }
                 }
 
-                // Check timeout
-                if ((System.currentTimeMillis() - startTime) > (timeoutSecs * 1000L)) {
-                    appendLog("[-] ERROR: Installation timed out after 15 minutes.");
-                    break;
-                }
-
-                // Stream logs
                 if (logFile.exists() && logFile.canRead()) {
                     try (RandomAccessFile raf = new RandomAccessFile(logFile, "r")) {
                         if (raf.length() > lastPos) {
@@ -323,8 +359,8 @@ public class MainActivity extends Activity {
                     } catch (Exception ignored) {}
                 }
 
-                // Read progress properties
                 String state = getSystemProperty("vendor.installer.state");
+                String serviceState = getSystemProperty("init.svc.install_to_emmc");
                 String percentStr = getSystemProperty("vendor.installer.percent");
                 if (!percentStr.isEmpty()) {
                     try {
@@ -338,41 +374,48 @@ public class MainActivity extends Activity {
                     } catch (Exception ignored) {}
                 }
 
-                if ("success".equalsIgnoreCase(state)) {
-                    finished = true;
-                    success = true;
-                } else if ("failed".equalsIgnoreCase(state) || "error".equalsIgnoreCase(state)) {
-                    finished = true;
-                    success = false;
+                boolean serviceStopped = "stopped".equalsIgnoreCase(serviceState);
+                boolean terminalSuccess = "success".equalsIgnoreCase(state);
+                boolean terminalFailure = "failed".equalsIgnoreCase(state)
+                        || "error".equalsIgnoreCase(state);
+
+                if (serviceStopped && terminalSuccess) {
+                    return INSTALL_RESULT_SUCCESS;
+                }
+                if (serviceStopped && terminalFailure) {
+                    return INSTALL_RESULT_FAILED;
+                }
+
+                // A timeout is not proof that the writer stopped. Keep monitoring
+                // and keep the UI locked instead of offering a destructive retry.
+                if (!timeoutNoticeShown
+                        && (System.currentTimeMillis() - startTime) > 900000L) {
+                    timeoutNoticeShown = true;
+                    appendLog("[-] Installation is taking longer than 15 minutes. "
+                            + "Monitoring continues; retry remains disabled.");
+                }
+
+                // If init reports stopped without a terminal result, completion is
+                // ambiguous. Fail closed rather than allowing another disk erase.
+                if (serviceStopped && !terminalSuccess && !terminalFailure
+                        && (System.currentTimeMillis() - startTime) > 10000L) {
+                    appendLog("[-] Installer service stopped without a final success/failure state.");
+                    return INSTALL_RESULT_UNKNOWN;
                 }
             }
-
-            // Read any final lines remaining in the log file
-            if (logFile.exists() && logFile.canRead()) {
-                try (RandomAccessFile raf = new RandomAccessFile(logFile, "r")) {
-                    if (raf.length() > lastPos) {
-                        raf.seek(lastPos);
-                        String line;
-                        while ((line = raf.readLine()) != null) {
-                            appendLog(line);
-                        }
-                    }
-                } catch (Exception ignored) {}
-            }
-
-            return success;
         } catch (Exception e) {
             appendLog("[-] Installer exception: " + e.getMessage());
-            return false;
+            return INSTALL_RESULT_UNKNOWN;
         }
     }
 
-    private void setSystemProperty(String key, String value) {
+    private boolean setSystemProperty(String key, String value) {
         try {
             Process p = Runtime.getRuntime().exec(new String[]{"setprop", key, value});
-            p.waitFor();
+            return p.waitFor() == 0;
         } catch (Exception e) {
             appendLog("[-] Warning: Failed to set " + key + ": " + e.getMessage());
+            return false;
         }
     }
 
