@@ -134,12 +134,31 @@ public class MainActivity extends Activity {
                 if (parts.length >= 2 && (parts[1].equals("/metadata") || parts[1].equals("/data"))) {
                     String dev = parts[0];
                     if (dev.startsWith("/dev/block/")) {
-                        String devBase = new File(dev).getName();
-                        if (devBase.startsWith("mmcblk") || devBase.startsWith("nvme")) {
-                            bootDisk = devBase.replaceFirst("p[0-9]+$", "");
-                        } else {
-                            bootDisk = devBase.replaceFirst("[0-9]+$", "");
+                        String devBase;
+                        try {
+                            // Resolve /dev/block/by-name/... symlinks to the
+                            // actual block node before deriving the parent disk.
+                            devBase = new File(dev).getCanonicalFile().getName();
+                        } catch (Exception e) {
+                            appendLog("[-] Could not resolve boot source " + dev + ": " + e.getMessage());
+                            continue;
                         }
+
+                        String candidateDisk = "";
+                        if (devBase.matches("mmcblk[0-9]+p[0-9]+")) {
+                            candidateDisk = devBase.replaceFirst("p[0-9]+$", "");
+                        } else if (devBase.matches("nvme[0-9]+n[0-9]+p[0-9]+")) {
+                            candidateDisk = devBase.replaceFirst("p[0-9]+$", "");
+                        } else if (devBase.matches("sd[a-z]+[0-9]+")) {
+                            candidateDisk = devBase.replaceFirst("[0-9]+$", "");
+                        } else if (devBase.matches("mmcblk[0-9]+|nvme[0-9]+n[0-9]+|sd[a-z]+")) {
+                            candidateDisk = devBase;
+                        } else {
+                            appendLog("[-] Boot source is not a recognized physical disk: " + devBase);
+                            continue;
+                        }
+
+                        bootDisk = candidateDisk;
                         appendLog("[+] Boot source identified: /dev/block/" + bootDisk);
                         break;
                     }
