@@ -288,7 +288,7 @@ bool WorkerRequest(const std::string& request, std::string* reply,
     timeval timeout{kWorkerTimeoutSeconds, 0};
     (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
     (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
-    const std::string framed = request + "\\n";
+    const std::string framed = request + "\n";
     bool ok = WriteAll(fd, framed.data(), framed.size());
     if (ok) ok = ReadBounded(fd, reply, kMaxWorkerReplyBytes);
     if (ok) *peerPid = credentials.pid;
