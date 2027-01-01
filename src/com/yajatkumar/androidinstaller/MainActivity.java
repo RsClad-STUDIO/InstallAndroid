@@ -149,8 +149,17 @@ public class MainActivity extends Activity {
             appendLog("[-] Note: Could not read /proc/mounts: " + e.getMessage());
         }
 
+        // Never guess the boot disk. If /proc/mounts did not expose a
+        // recognizable physical source, target selection cannot be made safely.
         if (bootDisk.isEmpty()) {
-            bootDisk = "sda";
+            titleView.setText("Unable to Identify Boot Storage");
+            infoView.setText("The current boot source could not be identified from /proc/mounts.\n"
+                    + "Installation is disabled to prevent erasing the wrong disk.\n"
+                    + "Check the live USB mount layout and installer logs.");
+            installButton.setEnabled(false);
+            installButton.setText("Boot Storage Unknown - Install Disabled");
+            appendLog("[-] ERROR: Could not identify the boot disk. Refusing to offer an install target.");
+            return;
         }
 
         // Check if already booted from internal storage
