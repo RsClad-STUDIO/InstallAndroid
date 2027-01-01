@@ -217,8 +217,16 @@ public class MainActivity extends Activity {
                 || "restarting".equalsIgnoreCase(serviceState)
                 || "stopping".equalsIgnoreCase(serviceState);
 
+        boolean terminalState = "success".equalsIgnoreCase(state)
+                || "failed".equalsIgnoreCase(state) || "error".equalsIgnoreCase(state);
+        boolean serviceStateKnown = "running".equalsIgnoreCase(serviceState)
+                || "restarting".equalsIgnoreCase(serviceState)
+                || "stopping".equalsIgnoreCase(serviceState)
+                || "stopped".equalsIgnoreCase(serviceState);
+
         if (serviceActive || "starting".equalsIgnoreCase(state)
-                || "running".equalsIgnoreCase(state)) {
+                || "running".equalsIgnoreCase(state)
+                || (terminalState && !"stopped".equalsIgnoreCase(serviceState))) {
             installButton.setEnabled(false);
             installButton.setText("Installer State Requires Attention");
             infoView.append("\n\nAn installation may still be running, or its state is uncertain. "
@@ -231,6 +239,12 @@ public class MainActivity extends Activity {
             installButton.setText("Installation Complete");
             appendLog("[+] A completed installation was detected.");
             showRebootDialog();
+        } else if (!state.isEmpty() && !serviceStateKnown) {
+            installButton.setEnabled(false);
+            installButton.setText("Installer State Unknown - Retry Disabled");
+            infoView.append("\n\nThe installer service state cannot be verified. "
+                    + "A new installation is blocked until the state is checked.");
+            appendLog("[-] Installer service state is unavailable; retry is disabled.");
         }
     }
 
