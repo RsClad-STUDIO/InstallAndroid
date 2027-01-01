@@ -347,7 +347,8 @@ bool QueryWorkerOperation(const std::string& operationId,
         (input >> extra) || marker != "STATUS" || version != "1" ||
         (state != "prepared" && state != "aborted") ||
         returnedId != operationId || !IsOperationId(returnedId) ||
-        pid <= 0 || pid > INT32_MAX || pid != peerPid || startTime == 0) {
+        pid <= 0 || pid > INT32_MAX ||
+        (state == "prepared" && pid != peerPid) || startTime == 0) {
         return false;
     }
     identity->operationId = returnedId;
