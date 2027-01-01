@@ -1,0 +1,6 @@
+# Installer-only private Binder broker. No disk privileges are assigned here.
+service installer_broker /system_ext/bin/installer_broker
+    class late_start
+    user system
+    group system
+    interface aidl com.yajatkumar.androidinstaller.ipc.IInstallerService/default
