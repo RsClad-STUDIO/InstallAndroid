@@ -39,7 +39,7 @@ public:
         }
         // Do not fall back to vendor.installer.* properties or launch the
         // legacy init service. A dedicated worker must be integrated first.
-        return ndk::ScopedAStatus::fromExceptionCode(
+        return ndk::ScopedAStatus::fromExceptionCodeWithMessage(
                 EX_UNSUPPORTED_OPERATION,
                 "Installer worker is not integrated; no disk operation was started");
     }
