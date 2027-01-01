@@ -48,7 +48,7 @@ constexpr char kJournalDirectory[] = "/metadata/installer_broker";
 constexpr char kJournalName[] = "journal";
 constexpr uid_t kSystemUid = 1000;
 constexpr size_t kMaxJournalBytes = 4096;
-constexpr size_t kMaxWorkerReplyBytes = 64;
+constexpr size_t kMaxWorkerReplyBytes = 256;
 constexpr int kWorkerTimeoutSeconds = 2;
 
 struct Journal {
@@ -175,8 +175,9 @@ bool ParseJournal(const std::string& text, Journal* journal) {
     }
 
     const std::string& state = fields["state"];
-    if (state != "idle" && state != "starting" && state != "running" &&
-        state != "succeeded" && state != "failed" && state != "unknown") {
+    if (state != "idle" && state != "starting" && state != "prepared" &&
+        state != "running" && state != "succeeded" && state != "failed" &&
+        state != "unknown") {
         return false;
     }
     if (!IsSafeToken(fields["operation_id"], 64) ||
@@ -188,7 +189,12 @@ bool ParseJournal(const std::string& text, Journal* journal) {
         (!fields["operation_id"].empty() || !fields["target"].empty() || pid != 0)) {
         return false;
     }
-    if ((state == "starting" || state == "running") &&
+    if (state == "starting" &&
+        ((!fields["operation_id"].empty() && (pid <= 0 || startTime == 0)) ||
+         (fields["operation_id"].empty() && (pid != 0 || startTime != 0)))) {
+        return false;
+    }
+    if ((state == "prepared" || state == "running") &&
         (fields["operation_id"].empty() || pid <= 0 || startTime == 0)) {
         return false;
     }
@@ -237,31 +243,129 @@ bool ReadProcessStartTime(pid_t pid, uint64_t* startTime) {
     return false;
 }
 
-bool ProbeWorker(std::string* detail) {
+struct WorkerIdentity {
+    std::string operationId;
+    pid_t pid = 0;
+    uint64_t startTime = 0;
+};
+
+bool IsOperationId(const std::string& value) {
+    if (value.size() != 32) return false;
+    for (const unsigned char c : value) {
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+    }
+    return true;
+}
+
+bool IsWholeDiskTarget(const std::string& input) {
+    std::string name = input;
+    constexpr char prefix[] = "/dev/block/";
+    if (name.compare(0, sizeof(prefix) - 1, prefix) == 0) {
+        name.erase(0, sizeof(prefix) - 1);
+    }
+    if (name.empty() || name.size() > 64) return false;
+    if (name.compare(0, 6, "mmcblk") == 0) {
+        const std::string digits = name.substr(6);
+        return !digits.empty() && digits.size() <= 2 &&
+               digits.find_first_not_of("0123456789") == std::string::npos;
+    }
+    if (name.compare(0, 4, "nvme") == 0) {
+        size_t pos = 4;
+        const size_t controllerStart = pos;
+        while (pos < name.size() && name[pos] >= '0' && name[pos] <= '9') ++pos;
+        if (pos == controllerStart || pos >= name.size() || name[pos++] != 'n') return false;
+        const size_t namespaceStart = pos;
+        while (pos < name.size() && name[pos] >= '0' && name[pos] <= '9') ++pos;
+        return pos == name.size() && pos > namespaceStart;
+    }
+    return name.size() == 3 && name.compare(0, 2, "sd") == 0 &&
+           name[2] >= 'a' && name[2] <= 'z';
+}
+
+bool WorkerRequest(const std::string& request, std::string* reply) {
+    if (reply == nullptr || request.empty() || request.size() > 160) return false;
     const int fd = socket_local_client("installer_worker",
                                        ANDROID_SOCKET_NAMESPACE_RESERVED,
                                        SOCK_STREAM);
-    if (fd < 0) {
-        if (detail != nullptr) *detail = "worker socket unavailable";
-        return false;
-    }
-
+    if (fd < 0) return false;
     timeval timeout{kWorkerTimeoutSeconds, 0};
     (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
     (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
-
-    bool ok = WriteAll(fd, "PING\n", 5);
-    std::string reply;
-    if (ok) ok = ReadBounded(fd, &reply, kMaxWorkerReplyBytes);
+    const std::string framed = request + "\n";
+    bool ok = WriteAll(fd, framed.data(), framed.size());
+    if (ok) ok = ReadBounded(fd, reply, kMaxWorkerReplyBytes);
     close(fd);
+    return ok;
+}
 
-    if (ok && reply == "NOT_READY\n") {
-        if (detail != nullptr) *detail = "worker reachable; install protocol disabled";
-        return true;
+bool ParseWorkerIdentity(const std::string& reply, const std::string& prefix,
+                         WorkerIdentity* identity) {
+    if (identity == nullptr || reply.empty() || reply.back() != '\n') return false;
+    std::istringstream input(reply);
+    std::string marker, version, operationId, extra;
+    int64_t pid = 0;
+    uint64_t startTime = 0;
+    if (!(input >> marker >> version >> operationId >> pid >> startTime) ||
+        (input >> extra) || marker != prefix || version != "1" ||
+        !IsOperationId(operationId) || pid <= 0 || pid > INT32_MAX ||
+        startTime == 0) {
+        return false;
     }
-    if (detail != nullptr) {
-        *detail = ok ? "unexpected worker protocol response" : "worker request timed out or failed";
+    identity->operationId = operationId;
+    identity->pid = static_cast<pid_t>(pid);
+    identity->startTime = startTime;
+    return true;
+}
+
+bool WorkerPrepare(const std::string& target, WorkerIdentity* identity) {
+    std::string reply;
+    if (!WorkerRequest("PREPARE " + target, &reply) ||
+        !ParseWorkerIdentity(reply, "READY", identity)) {
+        return false;
     }
+    uint64_t actualStartTime = 0;
+    return ReadProcessStartTime(identity->pid, &actualStartTime) &&
+           actualStartTime == identity->startTime;
+}
+
+bool WorkerAbort(const std::string& operationId) {
+    if (!IsOperationId(operationId)) return false;
+    std::string reply;
+    return WorkerRequest("ABORT " + operationId, &reply) &&
+           reply == "ABORTED " + operationId + "\n";
+}
+
+bool QueryWorkerOperation(const std::string& operationId,
+                          WorkerIdentity* identity) {
+    if (!IsOperationId(operationId) || identity == nullptr) return false;
+    std::string reply;
+    if (!WorkerRequest("STATUS " + operationId, &reply) ||
+        !ParseWorkerIdentity(reply, "STATUS", identity)) {
+        return false;
+    }
+    // The worker's STATUS response includes the state between marker and ID.
+    return false;
+}
+
+bool ProbeWorker(std::string* detail) {
+    std::string reply;
+    if (WorkerRequest("PING", &reply)) {
+        std::istringstream input(reply);
+        std::string marker, version, extra;
+        int64_t pid = 0;
+        uint64_t startTime = 0;
+        if ((input >> marker >> version >> pid >> startTime) &&
+            !(input >> extra) && marker == "PONG" && version == "1" &&
+            pid > 0 && pid <= INT32_MAX && startTime != 0) {
+            uint64_t actualStartTime = 0;
+            if (ReadProcessStartTime(static_cast<pid_t>(pid), &actualStartTime) &&
+                actualStartTime == startTime) {
+                if (detail != nullptr) *detail = "worker reachable; PREPARE-only protocol";
+                return true;
+            }
+        }
+    }
+    if (detail != nullptr) *detail = "worker identity unavailable or protocol mismatch";
     return false;
 }
 
@@ -334,6 +438,94 @@ public:
         return journal_.valid;
     }
 
+    bool PrepareHandshake(const std::string& target, std::string* error) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (error != nullptr) error->clear();
+        if (!journal_.valid || journal_.state != "idle") {
+            if (error != nullptr) *error = "journal is not idle; refusing another request";
+            return false;
+        }
+        if (!IsWholeDiskTarget(target)) {
+            if (error != nullptr) *error = "target must be a whole eMMC, NVMe, or SD/SATA disk";
+            return false;
+        }
+
+        const int directory = OpenDirectory();
+        if (directory < 0) {
+            if (error != nullptr) *error = "journal directory unavailable";
+            journal_.valid = false;
+            journal_.state = "unknown";
+            journal_.error = "journal directory unavailable";
+            return false;
+        }
+
+        journal_ = Journal{};
+        journal_.state = "starting";
+        journal_.target = target;
+        if (!SaveLocked(directory)) {
+            journal_.valid = false;
+            journal_.state = "unknown";
+            journal_.error = "could not persist prepare intent";
+            (void)SaveLocked(directory);
+            close(directory);
+            if (error != nullptr) *error = journal_.error;
+            return false;
+        }
+
+        WorkerIdentity identity;
+        if (!WorkerPrepare(target, &identity)) {
+            journal_.valid = false;
+            journal_.state = "unknown";
+            journal_.error = "worker PREPARE acknowledgement was missing or invalid";
+            (void)SaveLocked(directory);
+            close(directory);
+            if (error != nullptr) *error = journal_.error;
+            return false;
+        }
+
+        journal_.state = "prepared";
+        journal_.operationId = identity.operationId;
+        journal_.workerPid = identity.pid;
+        journal_.workerStartTime = identity.startTime;
+        journal_.percent = 0;
+        journal_.exitCode = -1;
+        if (!SaveLocked(directory)) {
+            journal_.valid = false;
+            journal_.state = "unknown";
+            journal_.error = "could not persist worker acknowledgement";
+            (void)SaveLocked(directory);
+            (void)WorkerAbort(identity.operationId);
+            close(directory);
+            if (error != nullptr) *error = journal_.error;
+            return false;
+        }
+
+        // This stage only tests ownership/acknowledgement. It deliberately
+        // aborts the in-memory PREPARE reservation and never starts install.
+        if (!WorkerAbort(identity.operationId)) {
+            journal_.valid = false;
+            journal_.state = "unknown";
+            journal_.error = "worker reservation could not be released; manual recovery required";
+            (void)SaveLocked(directory);
+            close(directory);
+            if (error != nullptr) *error = journal_.error;
+            return false;
+        }
+
+        journal_ = Journal{};
+        if (!SaveLocked(directory)) {
+            journal_.valid = false;
+            journal_.state = "unknown";
+            journal_.error = "could not persist completed protocol handshake";
+            (void)SaveLocked(directory);
+            close(directory);
+            if (error != nullptr) *error = journal_.error;
+            return false;
+        }
+        close(directory);
+        return true;
+    }
+
     Journal Snapshot() {
         std::lock_guard<std::mutex> lock(mutex_);
         return journal_;
@@ -400,13 +592,20 @@ class InstallerService final : public BnInstallerService {
 public:
     ndk::ScopedAStatus startInstall(const std::string& targetDisk,
                                     std::string* outOperationId) override {
-        (void)targetDisk;
         if (outOperationId != nullptr) outOperationId->clear();
-        // Worker reports NOT_READY. Never fall back to the legacy property
-        // trigger and never begin a partition write from this stage.
+        std::string error;
+        if (!gJournal.PrepareHandshake(targetDisk, &error)) {
+            return ndk::ScopedAStatus::fromExceptionCodeWithMessage(
+                    EX_UNSUPPORTED_OPERATION,
+                    error.empty() ? "Worker prepare handshake failed; no disk operation was started"
+                                  : error.c_str());
+        }
+        // The operation ID is intentionally not exposed as an install ID:
+        // PREPARE was acknowledged and durably journaled, then ABORTed. No
+        // COMMIT/START command exists and no partition write can occur.
         return ndk::ScopedAStatus::fromExceptionCodeWithMessage(
                 EX_UNSUPPORTED_OPERATION,
-                "Installer worker protocol is not enabled; no disk operation was started");
+                "Worker PREPARE/ABORT handshake passed; installation remains disabled");
     }
 
     ndk::ScopedAStatus getCurrentStatus(InstallerStatus* out) override {
