@@ -100,6 +100,7 @@ int main() {
     if (status != STATUS_OK) {
         return 1;
     }
+    ABinderProcess_startThreadPool();
     ABinderProcess_joinThreadPool();
     return 0;
 }
