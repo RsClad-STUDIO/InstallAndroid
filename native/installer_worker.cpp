@@ -4,14 +4,18 @@
  *
  * Unprivileged installer protocol endpoint.
  *
- * PREPARE only allocates a short-lived in-memory operation identity. No disk
- * access, property writes, process execution, or installation is performed.
+ * PREPARE reserves an operation identity only. The durable state journal
+ * prevents a restarted worker from silently forgetting an unresolved
+ * reservation. No disk access, property writes, process execution, or install
+ * operation is performed in this protocol stage.
  */
 #include <cutils/sockets.h>
 
 #include <sys/random.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/time.h>
+#include <fcntl.h>
 #include <unistd.h>
 
 #include <cerrno>
@@ -21,23 +25,28 @@
 #include <cstring>
 #include <sstream>
 #include <string>
+#include <map>
 
 namespace {
 constexpr char kSocketName[] = "installer_worker";
 constexpr char kExpectedPeerContext[] = "u:r:installer_broker:s0";
+constexpr char kStateDirectory[] = "/metadata/installer_worker";
+constexpr char kStateFile[] = "state";
 constexpr uid_t kSystemUid = 1000;
 constexpr size_t kMaxRequestBytes = 256;
+constexpr size_t kMaxStateBytes = 512;
 constexpr size_t kMaxTargetBytes = 64;
 
-struct PreparedOperation {
-    bool active = false;
+struct OperationState {
+    std::string state = "idle";
     std::string id;
     std::string target;
     pid_t pid = 0;
     uint64_t startTime = 0;
+    bool valid = true;
 };
 
-PreparedOperation gOperation;
+OperationState gOperation;
 
 bool ReadSelfStartTime(uint64_t* startTime) {
     if (startTime == nullptr) return false;
@@ -117,6 +126,14 @@ bool MakeOperationId(std::string* id) {
     return true;
 }
 
+bool IsOperationId(const std::string& value) {
+    if (value.size() != 32) return false;
+    for (const unsigned char c : value) {
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+    }
+    return true;
+}
+
 bool IsTrustedBroker(int fd) {
     struct ucred credentials {};
     socklen_t credentialsSize = sizeof(credentials);
@@ -155,6 +172,188 @@ bool ReadRequest(int fd, std::string* request) {
     return false;
 }
 
+bool WriteAll(int fd, const std::string& data) {
+    size_t offset = 0;
+    while (offset < data.size()) {
+        const ssize_t count = write(fd, data.data() + offset, data.size() - offset);
+        if (count < 0 && errno == EINTR) continue;
+        if (count <= 0) return false;
+        offset += static_cast<size_t>(count);
+    }
+    return true;
+}
+
+int OpenStateDirectory() {
+    const int fd = open(kStateDirectory,
+                        O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) return -1;
+    struct stat st {};
+    if (fstat(fd, &st) != 0 || !S_ISDIR(st.st_mode) ||
+        st.st_uid != kSystemUid || (st.st_mode & 0077) != 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+std::string SerializeState(const OperationState& state) {
+    std::ostringstream out;
+    out << "version=1\n"
+        << "state=" << state.state << "\n"
+        << "operation_id=" << (state.id.empty() ? "-" : state.id) << "\n"
+        << "target=" << (state.target.empty() ? "-" : state.target) << "\n"
+        << "pid=" << state.pid << "\n"
+        << "start_time=" << state.startTime << "\n";
+    return out.str();
+}
+
+bool ParseUnsigned(const std::string& value, uint64_t* result) {
+    if (result == nullptr || value.empty() ||
+        value.find_first_not_of("0123456789") != std::string::npos) return false;
+    errno = 0;
+    char* end = nullptr;
+    const unsigned long long parsed = strtoull(value.c_str(), &end, 10);
+    if (errno != 0 || end == value.c_str() || *end != '\0') return false;
+    *result = static_cast<uint64_t>(parsed);
+    return true;
+}
+
+bool ParseState(const std::string& data, OperationState* state) {
+    if (state == nullptr || data.empty() || data.back() != '\n') return false;
+    std::istringstream input(data);
+    std::map<std::string, std::string> fields;
+    std::string line;
+    while (std::getline(input, line)) {
+        const size_t separator = line.find('=');
+        if (separator == std::string::npos || separator == 0 ||
+            separator + 1 >= line.size()) return false;
+        const std::string key = line.substr(0, separator);
+        const std::string value = line.substr(separator + 1);
+        if (!fields.emplace(key, value).second) return false;
+    }
+    if (fields.size() != 6 || fields["version"] != "1" ||
+        (fields["state"] != "idle" && fields["state"] != "starting" &&
+         fields["state"] != "prepared" && fields["state"] != "aborting" &&
+         fields["state"] != "aborted" && fields["state"] != "unknown")) {
+        return false;
+    }
+
+    uint64_t pid = 0, startTime = 0;
+    if (!ParseUnsigned(fields["pid"], &pid) || pid > INT32_MAX ||
+        !ParseUnsigned(fields["start_time"], &startTime)) return false;
+
+    const std::string id = fields["operation_id"] == "-"
+                                   ? "" : fields["operation_id"];
+    const std::string target = fields["target"] == "-"
+                                   ? "" : fields["target"];
+    if ((!id.empty() && !IsOperationId(id)) ||
+        (!target.empty() && !IsWholeDiskTarget(target))) return false;
+
+    const std::string& phase = fields["state"];
+    if (phase == "idle") {
+        if (!id.empty() || !target.empty() || pid != 0 || startTime != 0) return false;
+    } else if (phase == "unknown" && id.empty()) {
+        if (pid != 0 || startTime != 0) return false;
+    } else if (id.empty() || target.empty() || pid == 0 || startTime == 0) {
+        return false;
+    }
+
+    state->state = phase;
+    state->id = id;
+    state->target = target;
+    state->pid = static_cast<pid_t>(pid);
+    state->startTime = startTime;
+    state->valid = true;
+    return true;
+}
+
+bool PersistState() {
+    const int directory = OpenStateDirectory();
+    if (directory < 0) return false;
+
+    static uint32_t sequence = 0;
+    char tempName[96];
+    snprintf(tempName, sizeof(tempName), ".state.tmp.%d.%u",
+             getpid(), ++sequence);
+    const int fd = openat(directory, tempName,
+                          O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW,
+                          0600);
+    if (fd < 0) {
+        close(directory);
+        return false;
+    }
+
+    const std::string data = SerializeState(gOperation);
+    bool ok = WriteAll(fd, data) && fsync(fd) == 0;
+    if (close(fd) != 0) ok = false;
+    if (ok && renameat(directory, tempName, directory, kStateFile) != 0) ok = false;
+    if (ok && fsync(directory) != 0) ok = false;
+    if (!ok) (void)unlinkat(directory, tempName, 0);
+    close(directory);
+    return ok;
+}
+
+bool LoadState() {
+    const int directory = OpenStateDirectory();
+    if (directory < 0) return false;
+
+    const int fd = openat(directory, kStateFile,
+                          O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0 && errno == ENOENT) {
+        gOperation = OperationState{};
+        const bool saved = PersistState();
+        close(directory);
+        return saved;
+    }
+    if (fd < 0) {
+        close(directory);
+        return false;
+    }
+
+    struct stat st {};
+    bool ok = fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
+              st.st_uid == kSystemUid && (st.st_mode & 0077) == 0 &&
+              st.st_size > 0 && static_cast<uint64_t>(st.st_size) <= kMaxStateBytes;
+    std::string data;
+    if (ok) {
+        data.resize(static_cast<size_t>(st.st_size));
+        size_t offset = 0;
+        while (offset < data.size()) {
+            const ssize_t count = read(fd, &data[offset], data.size() - offset);
+            if (count < 0 && errno == EINTR) continue;
+            if (count <= 0) {
+                ok = false;
+                break;
+            }
+            offset += static_cast<size_t>(count);
+        }
+    }
+    close(fd);
+    close(directory);
+
+    OperationState loaded;
+    if (!ok || !ParseState(data, &loaded)) {
+        gOperation = OperationState{};
+        gOperation.state = "unknown";
+        gOperation.valid = false;
+        (void)PersistState();
+        return false;
+    }
+
+    gOperation = loaded;
+    // A prepared/starting/aborting reservation from a previous process cannot
+    // be adopted by a new worker instance. Preserve its identity but block
+    // future PREPARE requests until explicit recovery is implemented.
+    if (gOperation.state == "prepared" || gOperation.state == "starting" ||
+        gOperation.state == "aborting") {
+        gOperation.state = "unknown";
+        gOperation.valid = false;
+        (void)PersistState();
+        return false;
+    }
+    return gOperation.valid;
+}
+
 void Reply(int fd, const std::string& response) {
     size_t offset = 0;
     while (offset < response.size()) {
@@ -167,9 +366,9 @@ void Reply(int fd, const std::string& response) {
 }
 
 std::string CurrentStatus() {
-    if (!gOperation.active) return "STATUS 1 none\n";
     std::ostringstream out;
-    out << "STATUS 1 prepared " << gOperation.id << " "
+    out << "STATUS 1 " << gOperation.state << " "
+        << (gOperation.id.empty() ? "-" : gOperation.id) << " "
         << gOperation.pid << " " << gOperation.startTime << "\n";
     return out.str();
 }
@@ -212,9 +411,11 @@ void HandleClient(int fd) {
 
     if (request.compare(0, 10, "PREPARE 1 ") == 0) {
         const std::string target = request.substr(10);
-        if (!IsWholeDiskTarget(target)) {
+        if (!gOperation.valid) {
+            Reply(fd, "ERR RECOVERY_REQUIRED\n");
+        } else if (!IsWholeDiskTarget(target)) {
             Reply(fd, "ERR INVALID_TARGET\n");
-        } else if (gOperation.active) {
+        } else if (gOperation.state != "idle" && gOperation.state != "aborted") {
             Reply(fd, "ERR BUSY\n");
         } else {
             uint64_t startTime = 0;
@@ -222,15 +423,29 @@ void HandleClient(int fd) {
             if (!ReadSelfStartTime(&startTime) || !MakeOperationId(&operationId)) {
                 Reply(fd, "ERR IDENTITY_UNAVAILABLE\n");
             } else {
-                gOperation.active = true;
+                gOperation.state = "starting";
                 gOperation.id = operationId;
                 gOperation.target = target;
                 gOperation.pid = getpid();
                 gOperation.startTime = startTime;
-                std::ostringstream out;
-                out << "READY 1 " << gOperation.id << " "
-                    << gOperation.pid << " " << gOperation.startTime << "\n";
-                Reply(fd, out.str());
+                if (!PersistState()) {
+                    gOperation.state = "unknown";
+                    gOperation.valid = false;
+                    (void)PersistState();
+                    Reply(fd, "ERR STATE_PERSIST_FAILED\n");
+                } else {
+                    gOperation.state = "prepared";
+                    if (!PersistState()) {
+                        gOperation.state = "unknown";
+                        gOperation.valid = false;
+                        (void)PersistState();
+                        Reply(fd, "ERR STATE_PERSIST_FAILED\n");
+                    } else {
+                        Reply(fd, "READY 1 " + gOperation.id + " " +
+                                      std::to_string(gOperation.pid) + " " +
+                                      std::to_string(gOperation.startTime) + "\n");
+                    }
+                }
             }
         }
         close(fd);
@@ -239,7 +454,8 @@ void HandleClient(int fd) {
 
     if (request.compare(0, 9, "STATUS 1 ") == 0) {
         const std::string requestedId = request.substr(9);
-        if (gOperation.active && requestedId == gOperation.id) {
+        if (requestedId == gOperation.id &&
+            (gOperation.state == "prepared" || gOperation.state == "aborted")) {
             Reply(fd, CurrentStatus());
         } else {
             Reply(fd, "ERR UNKNOWN_OPERATION\n");
@@ -250,11 +466,26 @@ void HandleClient(int fd) {
 
     if (request.compare(0, 8, "ABORT 1 ") == 0) {
         const std::string requestedId = request.substr(8);
-        if (!gOperation.active) {
+        if (requestedId == gOperation.id && gOperation.state == "aborted") {
             Reply(fd, "ABORTED 1 " + requestedId + "\n");
-        } else if (requestedId == gOperation.id) {
-            gOperation = PreparedOperation{};
-            Reply(fd, "ABORTED 1 " + requestedId + "\n");
+        } else if (requestedId == gOperation.id && gOperation.state == "prepared") {
+            gOperation.state = "aborting";
+            if (!PersistState()) {
+                gOperation.state = "unknown";
+                gOperation.valid = false;
+                (void)PersistState();
+                Reply(fd, "ERR STATE_PERSIST_FAILED\n");
+            } else {
+                gOperation.state = "aborted";
+                if (!PersistState()) {
+                    gOperation.state = "unknown";
+                    gOperation.valid = false;
+                    (void)PersistState();
+                    Reply(fd, "ERR STATE_PERSIST_FAILED\n");
+                } else {
+                    Reply(fd, "ABORTED 1 " + requestedId + "\n");
+                }
+            }
         } else {
             Reply(fd, "ERR UNKNOWN_OPERATION\n");
         }
@@ -269,6 +500,13 @@ void HandleClient(int fd) {
 }  // namespace
 
 int main() {
+    if (!LoadState()) {
+        // Keep the endpoint alive for diagnostics, but all state-changing
+        // requests remain blocked while the durable journal is untrusted.
+        gOperation.valid = false;
+        if (gOperation.state != "unknown") gOperation.state = "unknown";
+    }
+
     const int listener = android_get_control_socket(kSocketName);
     if (listener < 0) return 1;
 
