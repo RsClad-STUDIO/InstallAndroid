@@ -282,18 +282,43 @@ bool IsWholeDiskTarget(const std::string& input) {
            name[2] >= 'a' && name[2] <= 'z';
 }
 
-bool WorkerRequest(const std::string& request, std::string* reply) {
-    if (reply == nullptr || request.empty() || request.size() > 160) return false;
+bool WorkerRequest(const std::string& request, std::string* reply,
+                   pid_t* peerPid) {
+    if (reply == nullptr || peerPid == nullptr || request.empty() ||
+        request.size() > 160) return false;
     const int fd = socket_local_client("installer_worker",
                                        ANDROID_SOCKET_NAMESPACE_RESERVED,
                                        SOCK_STREAM);
     if (fd < 0) return false;
+
+    struct ucred credentials {};
+    socklen_t credentialsSize = sizeof(credentials);
+    bool trusted = getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &credentials,
+                              &credentialsSize) == 0 &&
+                   credentials.uid == kSystemUid && credentials.pid > 0;
+    char peerContext[256] = {};
+    socklen_t contextSize = sizeof(peerContext);
+    if (trusted) {
+        trusted = getsockopt(fd, SOL_SOCKET, SO_PEERSEC, peerContext,
+                             &contextSize) == 0;
+    }
+    if (trusted) {
+        const size_t length = strnlen(peerContext,
+                contextSize < sizeof(peerContext) ? contextSize : sizeof(peerContext));
+        trusted = std::string(peerContext, length) == "u:r:installer_worker:s0";
+    }
+    if (!trusted) {
+        close(fd);
+        return false;
+    }
+
     timeval timeout{kWorkerTimeoutSeconds, 0};
     (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
     (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
-    const std::string framed = request + "\n";
+    const std::string framed = request + "\\n";
     bool ok = WriteAll(fd, framed.data(), framed.size());
     if (ok) ok = ReadBounded(fd, reply, kMaxWorkerReplyBytes);
+    if (ok) *peerPid = credentials.pid;
     close(fd);
     return ok;
 }
@@ -319,50 +344,33 @@ bool ParseWorkerIdentity(const std::string& reply, const std::string& prefix,
 
 bool WorkerPrepare(const std::string& target, WorkerIdentity* identity) {
     std::string reply;
-    if (!WorkerRequest("PREPARE " + target, &reply) ||
-        !ParseWorkerIdentity(reply, "READY", identity)) {
-        return false;
-    }
-    uint64_t actualStartTime = 0;
-    return ReadProcessStartTime(identity->pid, &actualStartTime) &&
-           actualStartTime == identity->startTime;
+    pid_t peerPid = 0;
+    return WorkerRequest("PREPARE " + target, &reply, &peerPid) &&
+           ParseWorkerIdentity(reply, "READY", identity) &&
+           identity->pid == peerPid;
 }
 
 bool WorkerAbort(const std::string& operationId) {
     if (!IsOperationId(operationId)) return false;
     std::string reply;
-    return WorkerRequest("ABORT " + operationId, &reply) &&
-           reply == "ABORTED " + operationId + "\n";
-}
-
-bool QueryWorkerOperation(const std::string& operationId,
-                          WorkerIdentity* identity) {
-    if (!IsOperationId(operationId) || identity == nullptr) return false;
-    std::string reply;
-    if (!WorkerRequest("STATUS " + operationId, &reply) ||
-        !ParseWorkerIdentity(reply, "STATUS", identity)) {
-        return false;
-    }
-    // The worker's STATUS response includes the state between marker and ID.
-    return false;
+    pid_t peerPid = 0;
+    return WorkerRequest("ABORT " + operationId, &reply, &peerPid) &&
+           peerPid > 0 && reply == "ABORTED " + operationId + "\n";
 }
 
 bool ProbeWorker(std::string* detail) {
     std::string reply;
-    if (WorkerRequest("PING", &reply)) {
+    pid_t peerPid = 0;
+    if (WorkerRequest("PING", &reply, &peerPid)) {
         std::istringstream input(reply);
         std::string marker, version, extra;
         int64_t pid = 0;
         uint64_t startTime = 0;
         if ((input >> marker >> version >> pid >> startTime) &&
             !(input >> extra) && marker == "PONG" && version == "1" &&
-            pid > 0 && pid <= INT32_MAX && startTime != 0) {
-            uint64_t actualStartTime = 0;
-            if (ReadProcessStartTime(static_cast<pid_t>(pid), &actualStartTime) &&
-                actualStartTime == startTime) {
-                if (detail != nullptr) *detail = "worker reachable; PREPARE-only protocol";
-                return true;
-            }
+            pid == peerPid && startTime != 0) {
+            if (detail != nullptr) *detail = "worker reachable; PREPARE-only protocol";
+            return true;
         }
     }
     if (detail != nullptr) *detail = "worker identity unavailable or protocol mismatch";
@@ -419,7 +427,8 @@ public:
             return false;
         }
 
-        if (journal_.state == "starting" || journal_.state == "running") {
+        if (journal_.state == "starting" || journal_.state == "prepared" ||
+            journal_.state == "running") {
             uint64_t actualStartTime = 0;
             if (journal_.workerPid <= 0 ||
                 !ReadProcessStartTime(journal_.workerPid, &actualStartTime) ||
