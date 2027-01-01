@@ -167,9 +167,9 @@ void Reply(int fd, const std::string& response) {
 }
 
 std::string CurrentStatus() {
-    if (!gOperation.active) return "STATUS none\n";
+    if (!gOperation.active) return "STATUS 1 none\n";
     std::ostringstream out;
-    out << "STATUS prepared " << gOperation.id << " "
+    out << "STATUS 1 prepared " << gOperation.id << " "
         << gOperation.pid << " " << gOperation.startTime << "\n";
     return out.str();
 }
@@ -191,7 +191,7 @@ void HandleClient(int fd) {
         return;
     }
 
-    if (request == "PING") {
+    if (request == "PING 1") {
         uint64_t startTime = 0;
         if (!ReadSelfStartTime(&startTime)) {
             Reply(fd, "ERR IDENTITY_UNAVAILABLE\n");
@@ -204,14 +204,14 @@ void HandleClient(int fd) {
         return;
     }
 
-    if (request == "STATUS_CURRENT") {
+    if (request == "STATUS_CURRENT 1") {
         Reply(fd, CurrentStatus());
         close(fd);
         return;
     }
 
-    if (request.compare(0, 8, "PREPARE ") == 0) {
-        const std::string target = request.substr(8);
+    if (request.compare(0, 10, "PREPARE 1 ") == 0) {
+        const std::string target = request.substr(10);
         if (!IsWholeDiskTarget(target)) {
             Reply(fd, "ERR INVALID_TARGET\n");
         } else if (gOperation.active) {
@@ -237,8 +237,8 @@ void HandleClient(int fd) {
         return;
     }
 
-    if (request.compare(0, 7, "STATUS ") == 0) {
-        const std::string requestedId = request.substr(7);
+    if (request.compare(0, 9, "STATUS 1 ") == 0) {
+        const std::string requestedId = request.substr(9);
         if (gOperation.active && requestedId == gOperation.id) {
             Reply(fd, CurrentStatus());
         } else {
@@ -248,13 +248,13 @@ void HandleClient(int fd) {
         return;
     }
 
-    if (request.compare(0, 6, "ABORT ") == 0) {
-        const std::string requestedId = request.substr(6);
+    if (request.compare(0, 8, "ABORT 1 ") == 0) {
+        const std::string requestedId = request.substr(8);
         if (!gOperation.active) {
-            Reply(fd, "ABORTED " + requestedId + "\n");
+            Reply(fd, "ABORTED 1 " + requestedId + "\n");
         } else if (requestedId == gOperation.id) {
             gOperation = PreparedOperation{};
-            Reply(fd, "ABORTED " + requestedId + "\n");
+            Reply(fd, "ABORTED 1 " + requestedId + "\n");
         } else {
             Reply(fd, "ERR UNKNOWN_OPERATION\n");
         }
