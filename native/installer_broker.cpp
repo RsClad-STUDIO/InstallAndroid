@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2027 The Android Open Source Project
+ * Copyright (C) 2027 Trogdor Android Installer contributors
  * SPDX-License-Identifier: Apache-2.0
  *
  * Private system_ext Binder broker for the Trogdor USB installer.
@@ -28,7 +28,6 @@ using aidl::com::yajatkumar::androidinstaller::ipc::InstallerStatus;
 namespace {
 constexpr char kServiceName[] =
         "com.yajatkumar.androidinstaller.ipc.IInstallerService/default";
-constexpr int32_t kMaxLogBytes = 64 * 1024;
 
 class InstallerService final : public BnInstallerService {
 public:
@@ -72,8 +71,6 @@ public:
         }
         // The broker has no /metadata access in this stage. Return an empty,
         // terminal chunk rather than exposing the legacy log file.
-        const int32_t bounded = maxBytes > kMaxLogBytes ? kMaxLogBytes : maxBytes;
-        (void)bounded;
         out->data.clear();
         out->nextOffset = offset;
         out->eof = true;
