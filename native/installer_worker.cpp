@@ -16,6 +16,7 @@
 
 #include <cerrno>
 #include <cstdint>
+#include <cstdlib>
 #include <cstdio>
 #include <cstring>
 #include <sstream>
@@ -40,7 +41,7 @@ PreparedOperation gOperation;
 
 bool ReadSelfStartTime(uint64_t* startTime) {
     if (startTime == nullptr) return false;
-    FILE* file = fopen("/proc/self/stat", "re");
+    FILE* file = fopen("/proc/self/stat", "r");
     if (file == nullptr) return false;
     char buffer[4096] = {};
     const bool readOk = fgets(buffer, sizeof(buffer), file) != nullptr;
