@@ -345,7 +345,7 @@ bool ParseWorkerIdentity(const std::string& reply, const std::string& prefix,
 bool WorkerPrepare(const std::string& target, WorkerIdentity* identity) {
     std::string reply;
     pid_t peerPid = 0;
-    return WorkerRequest("PREPARE " + target, &reply, &peerPid) &&
+    return WorkerRequest("PREPARE 1 " + target, &reply, &peerPid) &&
            ParseWorkerIdentity(reply, "READY", identity) &&
            identity->pid == peerPid;
 }
@@ -354,14 +354,14 @@ bool WorkerAbort(const std::string& operationId) {
     if (!IsOperationId(operationId)) return false;
     std::string reply;
     pid_t peerPid = 0;
-    return WorkerRequest("ABORT " + operationId, &reply, &peerPid) &&
-           peerPid > 0 && reply == "ABORTED " + operationId + "\n";
+    return WorkerRequest("ABORT 1 " + operationId, &reply, &peerPid) &&
+           peerPid > 0 && reply == "ABORTED 1 " + operationId + "\n";
 }
 
 bool ProbeWorker(std::string* detail) {
     std::string reply;
     pid_t peerPid = 0;
-    if (WorkerRequest("PING", &reply, &peerPid)) {
+    if (WorkerRequest("PING 1", &reply, &peerPid)) {
         std::istringstream input(reply);
         std::string marker, version, extra;
         int64_t pid = 0;
