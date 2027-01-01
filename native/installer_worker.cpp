@@ -189,7 +189,7 @@ int OpenStateDirectory() {
     if (fd < 0) return -1;
     struct stat st {};
     if (fstat(fd, &st) != 0 || !S_ISDIR(st.st_mode) ||
-        st.st_uid != kSystemUid || (st.st_mode & 0077) != 0) {
+        st.st_uid != kSystemUid || st.st_gid != kSystemUid || (st.st_mode & 0077) != 0) {
         close(fd);
         return -1;
     }
