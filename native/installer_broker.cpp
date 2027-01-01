@@ -216,33 +216,6 @@ bool ParseJournal(const std::string& text, Journal* journal) {
     return true;
 }
 
-bool ReadProcessStartTime(pid_t pid, uint64_t* startTime) {
-    if (pid <= 0 || startTime == nullptr) return false;
-    char path[64];
-    snprintf(path, sizeof(path), "/proc/%d/stat", pid);
-    const int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-    if (fd < 0) return false;
-
-    std::string content;
-    const bool readOk = ReadBounded(fd, &content, 4096);
-    close(fd);
-    if (!readOk || content.empty()) return false;
-
-    // comm (field 2) may contain spaces and parentheses. The final ')' marks
-    // its end; the first token after it is state (field 3).
-    const size_t closeParen = content.rfind(')');
-    if (closeParen == std::string::npos || closeParen + 1 >= content.size()) {
-        return false;
-    }
-    std::istringstream fields(content.substr(closeParen + 1));
-    std::string token;
-    for (int field = 3; field <= 22; ++field) {
-        if (!(fields >> token)) return false;
-        if (field == 22) return ParseUint64(token, startTime);
-    }
-    return false;
-}
-
 struct WorkerIdentity {
     std::string operationId;
     pid_t pid = 0;
@@ -350,12 +323,12 @@ bool WorkerPrepare(const std::string& target, WorkerIdentity* identity) {
            identity->pid == peerPid;
 }
 
-bool WorkerAbort(const std::string& operationId) {
-    if (!IsOperationId(operationId)) return false;
+bool WorkerAbort(const std::string& operationId, pid_t expectedPid) {
+    if (!IsOperationId(operationId) || expectedPid <= 0) return false;
     std::string reply;
     pid_t peerPid = 0;
     return WorkerRequest("ABORT 1 " + operationId, &reply, &peerPid) &&
-           peerPid > 0 && reply == "ABORTED 1 " + operationId + "\n";
+           peerPid == expectedPid && reply == "ABORTED 1 " + operationId + "\n";
 }
 
 bool QueryWorkerOperation(const std::string& operationId,
@@ -459,7 +432,7 @@ public:
             // PREPARE has no disk side effects in this protocol version. If the
             // same worker still owns the exact reservation, release that
             // reservation after broker restart; never resume an install.
-            if (owned && WorkerAbort(journal_.operationId)) {
+            if (owned && WorkerAbort(journal_.operationId, journal_.workerPid)) {
                 journal_ = Journal{};
                 const int recoveryDirectory = OpenDirectory();
                 if (recoveryDirectory < 0 || !SaveLocked(recoveryDirectory)) {
@@ -537,7 +510,7 @@ public:
             journal_.state = "unknown";
             journal_.error = "could not persist worker acknowledgement";
             (void)SaveLocked(directory);
-            (void)WorkerAbort(identity.operationId);
+            (void)WorkerAbort(identity.operationId, identity.pid);
             close(directory);
             if (error != nullptr) *error = journal_.error;
             return false;
@@ -545,7 +518,7 @@ public:
 
         // This stage only tests ownership/acknowledgement. It deliberately
         // aborts the in-memory PREPARE reservation and never starts install.
-        if (!WorkerAbort(identity.operationId)) {
+        if (!WorkerAbort(identity.operationId, identity.pid)) {
             journal_.valid = false;
             journal_.state = "unknown";
             journal_.error = "worker reservation could not be released; manual recovery required";
