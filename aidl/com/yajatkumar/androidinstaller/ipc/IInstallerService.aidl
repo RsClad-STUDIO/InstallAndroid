@@ -14,14 +14,14 @@ interface IInstallerService {
      * Starts one installation after validating the target. Returns a unique operation ID.
      * Throws ServiceSpecificException when another/uncertain operation blocks a new start.
      */
-    String startInstall(String targetDisk);
+    String startInstall(in String targetDisk);
 
     /** Returns the durable current operation, including after app reconnect. */
     InstallerStatus getCurrentStatus();
 
     /** Returns a status snapshot for the requested operation ID. */
-    InstallerStatus getStatus(String operationId);
+    InstallerStatus getStatus(in String operationId);
 
     /** Reads a bounded log chunk; maxBytes must be clamped by the service. */
-    InstallerLogChunk readLog(String operationId, long offset, int maxBytes);
+    InstallerLogChunk readLog(in String operationId, long offset, int maxBytes);
 }
