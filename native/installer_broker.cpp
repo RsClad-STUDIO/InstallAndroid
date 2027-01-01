@@ -218,6 +218,7 @@ bool ParseJournal(const std::string& text, Journal* journal) {
 
 struct WorkerIdentity {
     std::string operationId;
+    std::string state;
     pid_t pid = 0;
     uint64_t startTime = 0;
 };
@@ -344,12 +345,13 @@ bool QueryWorkerOperation(const std::string& operationId,
     uint64_t startTime = 0;
     if (!(input >> marker >> version >> state >> returnedId >> pid >> startTime) ||
         (input >> extra) || marker != "STATUS" || version != "1" ||
-        state != "prepared" || returnedId != operationId ||
-        !IsOperationId(returnedId) || pid <= 0 || pid > INT32_MAX ||
-        pid != peerPid || startTime == 0) {
+        (state != "prepared" && state != "aborted") ||
+        returnedId != operationId || !IsOperationId(returnedId) ||
+        pid <= 0 || pid > INT32_MAX || pid != peerPid || startTime == 0) {
         return false;
     }
     identity->operationId = returnedId;
+    identity->state = state;
     identity->pid = static_cast<pid_t>(pid);
     identity->startTime = startTime;
     return true;
@@ -429,10 +431,13 @@ public:
             const bool owned = QueryWorkerOperation(journal_.operationId, &identity) &&
                     identity.pid == journal_.workerPid &&
                     identity.startTime == journal_.workerStartTime;
-            // PREPARE has no disk side effects in this protocol version. If the
-            // same worker still owns the exact reservation, release that
-            // reservation after broker restart; never resume an install.
-            if (owned && WorkerAbort(journal_.operationId, journal_.workerPid)) {
+            // PREPARE has no disk side effects in this protocol version.
+            // The worker's durable "aborted" state closes the crash window
+            // where ABORT was persisted but the broker had not yet saved idle.
+            const bool released = owned &&
+                    (identity.state == "aborted" ||
+                     WorkerAbort(journal_.operationId, journal_.workerPid));
+            if (released) {
                 journal_ = Journal{};
                 const int recoveryDirectory = OpenDirectory();
                 if (recoveryDirectory < 0 || !SaveLocked(recoveryDirectory)) {
