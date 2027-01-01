@@ -67,6 +67,7 @@ cc_binary {
     ],
     shared_libs: [
         "libbinder_ndk",
+        "libcutils",
         "trogdor.installer-ndk",
     ],
     init_rc: ["native/installer_broker.rc"],
