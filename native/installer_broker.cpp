@@ -180,7 +180,20 @@ bool ParseJournal(const std::string& text, Journal* journal) {
         return false;
     }
     if (!IsSafeToken(fields["operation_id"], 64) ||
-        !IsSafeToken(fields["target"], 160)) {
+        !IsSafeToken(fields["target"], 160) ||
+        ((pid == 0) != (startTime == 0))) {
+        return false;
+    }
+    if (state == "idle" &&
+        (!fields["operation_id"].empty() || !fields["target"].empty() || pid != 0)) {
+        return false;
+    }
+    if ((state == "starting" || state == "running") &&
+        (fields["operation_id"].empty() || pid <= 0 || startTime == 0)) {
+        return false;
+    }
+    if ((state == "succeeded" || state == "failed") &&
+        fields["operation_id"].empty()) {
         return false;
     }
 
