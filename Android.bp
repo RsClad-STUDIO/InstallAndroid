@@ -60,7 +60,6 @@ prebuilt_etc {
 }
 
 // Installer-only NDK Binder broker; product inclusion is gated by the device tree.
-
 cc_binary {
     name: "installer_broker",
     srcs: [
@@ -71,5 +70,18 @@ cc_binary {
         "trogdor.installer-ndk",
     ],
     init_rc: ["native/installer_broker.rc"],
+    system_ext_specific: true,
+}
+
+// The worker is started by init in the installer-only product. Its local
+// socket is reachable only from the broker domain; it performs no disk I/O yet.
+cc_binary {
+    name: "installer_worker",
+    srcs: [
+        "native/installer_worker.cpp",
+    ],
+    shared_libs: [
+        "libcutils",
+    ],
     system_ext_specific: true,
 }
