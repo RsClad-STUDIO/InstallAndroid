@@ -18,6 +18,23 @@ package {
     default_applicable_licenses: ["Android-Apache-2.0"],
 }
 
+// Private Binder contract shared by the installer UI and its native broker.
+// Kept local (non-VINTF) because both endpoints are installed in system_ext.
+aidl_interface {
+    name: "trogdor.installer",
+    srcs: ["aidl/com/yajatkumar/androidinstaller/ipc/*.aidl"],
+    local_include_dir: "aidl",
+    unstable: true,
+    backend: {
+        java: {
+            enabled: true,
+        },
+        ndk: {
+            enabled: true,
+        },
+    },
+}
+
 android_app {
     name: "InstallAndroid",
     srcs: [
@@ -25,6 +42,7 @@ android_app {
     ],
     resource_dirs: ["res"],
     platform_apis: true,
+    static_libs: ["trogdor.installer-java"],
     certificate: "platform",
     privileged: true,
     system_ext_specific: true,
