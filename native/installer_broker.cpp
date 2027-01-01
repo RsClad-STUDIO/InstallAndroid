@@ -358,6 +358,30 @@ bool WorkerAbort(const std::string& operationId) {
            peerPid > 0 && reply == "ABORTED 1 " + operationId + "\n";
 }
 
+bool QueryWorkerOperation(const std::string& operationId,
+                          WorkerIdentity* identity) {
+    if (!IsOperationId(operationId) || identity == nullptr) return false;
+    std::string reply;
+    pid_t peerPid = 0;
+    if (!WorkerRequest("STATUS 1 " + operationId, &reply, &peerPid)) return false;
+
+    std::istringstream input(reply);
+    std::string marker, version, state, returnedId, extra;
+    int64_t pid = 0;
+    uint64_t startTime = 0;
+    if (!(input >> marker >> version >> state >> returnedId >> pid >> startTime) ||
+        (input >> extra) || marker != "STATUS" || version != "1" ||
+        state != "prepared" || returnedId != operationId ||
+        !IsOperationId(returnedId) || pid <= 0 || pid > INT32_MAX ||
+        pid != peerPid || startTime == 0) {
+        return false;
+    }
+    identity->operationId = returnedId;
+    identity->pid = static_cast<pid_t>(pid);
+    identity->startTime = startTime;
+    return true;
+}
+
 bool ProbeWorker(std::string* detail) {
     std::string reply;
     pid_t peerPid = 0;
@@ -427,22 +451,32 @@ public:
             return false;
         }
 
-        if (journal_.state == "starting" || journal_.state == "prepared" ||
-            journal_.state == "running") {
-            uint64_t actualStartTime = 0;
-            if (journal_.workerPid <= 0 ||
-                !ReadProcessStartTime(journal_.workerPid, &actualStartTime) ||
-                actualStartTime != journal_.workerStartTime) {
-                journal_.state = "unknown";
-                journal_.valid = false;
-                journal_.error = "worker identity cannot be verified after broker restart";
+        if (journal_.state == "prepared") {
+            WorkerIdentity identity;
+            const bool owned = QueryWorkerOperation(journal_.operationId, &identity) &&
+                    identity.pid == journal_.workerPid &&
+                    identity.startTime == journal_.workerStartTime;
+            // PREPARE has no disk side effects in this protocol version. If the
+            // same worker still owns the exact reservation, release that
+            // reservation after broker restart; never resume an install.
+            if (owned && WorkerAbort(journal_.operationId)) {
+                journal_ = Journal{};
+                const int recoveryDirectory = OpenDirectory();
+                if (recoveryDirectory < 0 || !SaveLocked(recoveryDirectory)) {
+                    journal_.valid = false;
+                    journal_.state = "unknown";
+                    journal_.error = "prepared reservation released but idle journal could not be persisted";
+                }
+                if (recoveryDirectory >= 0) close(recoveryDirectory);
             } else {
-                // The current worker protocol cannot yet prove which operation
-                // it owns. A matching PID alone is not sufficient to resume.
                 journal_.state = "unknown";
                 journal_.valid = false;
-                journal_.error = "worker is alive but operation ownership is unverified";
+                journal_.error = "prepared worker ownership could not be verified after broker restart";
             }
+        } else if (journal_.state == "starting" || journal_.state == "running") {
+            journal_.state = "unknown";
+            journal_.valid = false;
+            journal_.error = "worker identity cannot be verified after broker restart";
         }
         return journal_.valid;
     }
