@@ -345,7 +345,7 @@ bool QueryWorkerOperation(const std::string& operationId,
     uint64_t startTime = 0;
     if (!(input >> marker >> version >> state >> returnedId >> pid >> startTime) ||
         (input >> extra) || marker != "STATUS" || version != "1" ||
-        (state != "prepared" && state != "aborted") ||
+        (state != "prepared" && state != "aborted" && state != "unknown") ||
         returnedId != operationId || !IsOperationId(returnedId) ||
         pid <= 0 || pid > INT32_MAX ||
         (state == "prepared" && pid != peerPid) || startTime == 0) {
@@ -428,30 +428,7 @@ public:
         }
 
         if (journal_.state == "prepared") {
-            WorkerIdentity identity;
-            const bool owned = QueryWorkerOperation(journal_.operationId, &identity) &&
-                    identity.pid == journal_.workerPid &&
-                    identity.startTime == journal_.workerStartTime;
-            // PREPARE has no disk side effects in this protocol version.
-            // The worker's durable "aborted" state closes the crash window
-            // where ABORT was persisted but the broker had not yet saved idle.
-            const bool released = owned &&
-                    (identity.state == "aborted" ||
-                     WorkerAbort(journal_.operationId, journal_.workerPid));
-            if (released) {
-                journal_ = Journal{};
-                const int recoveryDirectory = OpenDirectory();
-                if (recoveryDirectory < 0 || !SaveLocked(recoveryDirectory)) {
-                    journal_.valid = false;
-                    journal_.state = "unknown";
-                    journal_.error = "prepared reservation released but idle journal could not be persisted";
-                }
-                if (recoveryDirectory >= 0) close(recoveryDirectory);
-            } else {
-                journal_.state = "unknown";
-                journal_.valid = false;
-                journal_.error = "prepared worker ownership could not be verified after broker restart";
-            }
+            (void)RecoverPreparedLocked();
         } else if (journal_.state == "starting" || journal_.state == "running") {
             journal_.state = "unknown";
             journal_.valid = false;
@@ -463,6 +440,15 @@ public:
     bool PrepareHandshake(const std::string& target, std::string* error) {
         std::lock_guard<std::mutex> lock(mutex_);
         if (error != nullptr) error->clear();
+        if (journal_.valid && journal_.state == "prepared" &&
+            !RecoverPreparedLocked()) {
+            if (error != nullptr) {
+                *error = journal_.error.empty()
+                        ? "worker reservation recovery is pending; refusing another request"
+                        : journal_.error;
+            }
+            return false;
+        }
         if (!journal_.valid || journal_.state != "idle") {
             if (error != nullptr) *error = "journal is not idle; refusing another request";
             return false;
@@ -554,6 +540,58 @@ public:
     }
 
 private:
+    bool RecoverPreparedLocked() {
+        if (!journal_.valid || journal_.state != "prepared") return false;
+
+        WorkerIdentity identity;
+        if (!QueryWorkerOperation(journal_.operationId, &identity)) {
+            journal_.error = "worker recovery is pending; journal remains locked";
+            return false;
+        }
+        if (identity.pid != journal_.workerPid ||
+            identity.startTime != journal_.workerStartTime) {
+            journal_.state = "unknown";
+            journal_.valid = false;
+            journal_.error = "worker operation identity does not match the durable broker journal";
+            const int directory = OpenDirectory();
+            if (directory >= 0) {
+                (void)SaveLocked(directory);
+                close(directory);
+            }
+            return false;
+        }
+        if (identity.state == "unknown") {
+            journal_.state = "unknown";
+            journal_.valid = false;
+            journal_.error = "worker restarted with an unresolved operation; manual recovery required";
+            const int directory = OpenDirectory();
+            if (directory >= 0) {
+                (void)SaveLocked(directory);
+                close(directory);
+            }
+            return false;
+        }
+
+        const bool released = identity.state == "aborted" ||
+                WorkerAbort(journal_.operationId, journal_.workerPid);
+        if (!released) {
+            journal_.error = "worker abort is not yet confirmed; journal remains locked";
+            return false;
+        }
+
+        journal_ = Journal{};
+        const int directory = OpenDirectory();
+        if (directory < 0 || !SaveLocked(directory)) {
+            journal_.valid = false;
+            journal_.state = "unknown";
+            journal_.error = "worker reservation released but idle journal could not be persisted";
+            if (directory >= 0) close(directory);
+            return false;
+        }
+        close(directory);
+        return true;
+    }
+
     int OpenDirectory() const {
         const int fd = open(kJournalDirectory,
                             O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
