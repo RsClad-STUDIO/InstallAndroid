@@ -455,7 +455,8 @@ void HandleClient(int fd) {
     if (request.compare(0, 9, "STATUS 1 ") == 0) {
         const std::string requestedId = request.substr(9);
         if (requestedId == gOperation.id &&
-            (gOperation.state == "prepared" || gOperation.state == "aborted")) {
+            (gOperation.state == "prepared" || gOperation.state == "aborted" ||
+             gOperation.state == "unknown")) {
             Reply(fd, CurrentStatus());
         } else {
             Reply(fd, "ERR UNKNOWN_OPERATION\n");
